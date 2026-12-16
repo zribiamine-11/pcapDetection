@@ -1,0 +1,43 @@
+# Traffic generators (Scapy) — normal + attacks
+
+| Script | Label | Runs on |
+|---|---|---|
+| `normal.py` | Normal | Kali |
+| `portscan.py` | PortScan | Kali |
+| `synflood.py` | SYN_Flood | Kali |
+| `httpflood.py` | HTTP_Flood | Kali |
+| `capture.sh` | — (records the PCAP) | Ubuntu |
+
+Every script: refuses targets outside `192.168.138.0/24`, needs `sudo`, and appends
+its session to `data/labels.csv` (used by `extractor/build_dataset.py`).
+Run `sudo python3 traffic_gen/<script>.py --help` for all options.
+
+## Recording one session
+1. **Ubuntu**: `sudo ./traffic_gen/capture.sh synflood_01`
+2. **Kali**: `sudo python3 traffic_gen/synflood.py --session synflood_01 --rate 500`
+3. **Ubuntu**: Ctrl+C when Kali has finished -> `data/pcaps/synflood_01.pcap`
+
+The session name must be identical on both machines.
+Never mix two classes from Kali in the same session.
+
+## Suggested sessions (variety = a model that generalises)
+| Session | Kali command (`sudo python3 traffic_gen/...`) |
+|---|---|
+| normal_01 | `normal.py --session normal_01 --duration 900` |
+| normal_02 | `normal.py --session normal_02 --duration 900 --users 6 --think 0.5-5` |
+| normal_03 | `normal.py --session normal_03 --duration 900 --users 2 --think 5-20` |
+| portscan_01 | `portscan.py --session portscan_01 --mode syn --ports 1-1024 --rate 200` |
+| portscan_02 | `portscan.py --session portscan_02 --mode mixed --ports 1-65535 --rate 1000` |
+| portscan_03 | `portscan.py --session portscan_03 --mode null --ports 1-1024 --rate 50` |
+| portscan_04 | `portscan.py --session portscan_04 --mode xmas --ports 1-500 --rate 20` |
+| synflood_01 | `synflood.py --session synflood_01 --rate 500` |
+| synflood_02 | `synflood.py --session synflood_02 --rate 2000 --drop-rst` |
+| synflood_03 | `synflood.py --session synflood_03 --rate 100 --dport 22` |
+| httpflood_01 | `httpflood.py --session httpflood_01 --rate 100` |
+| httpflood_02 | `httpflood.py --session httpflood_02 --rate 300 --workers 16 --requests 5` |
+| httpflood_03 | `httpflood.py --session httpflood_03 --rate 30 --random-paths` |
+
+Then copy `data/pcaps/*.pcap` (Ubuntu) and `data/labels.csv` (Kali) to Windows and run:
+```
+.venv\Scripts\python.exe -m extractor.build_dataset data/pcaps --labels data/labels.csv --out data/csv/dataset.csv
+```
