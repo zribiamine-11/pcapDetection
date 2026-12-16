@@ -99,6 +99,15 @@ class Blocker:
         for ip in [ip for ip, info in self.blocked.items() if info["until"] <= now]:
             self.unblock(ip)
 
+    def snapshot(self, now=None):
+        """Blocked IPs for the dashboard: [{ip, label, confidence, since, until, remaining}]."""
+        now = time.time() if now is None else now
+        with self._lock:
+            items = [dict(info, ip=ip) for ip, info in self.blocked.items()]
+        for item in items:
+            item["remaining"] = max(0.0, item["until"] - now)
+        return sorted(items, key=lambda i: i["since"], reverse=True)
+
     def list_kernel_rules(self):
         return self._run("-n", "-L", CHAIN, "--line-numbers", check=False).stdout
 

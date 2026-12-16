@@ -13,6 +13,8 @@ Every alert is printed and stored in SQLite (ids/alerts.db) for the dashboard.
 
 Live, on the Ubuntu victim (root needed to sniff and to block):
     sudo .venv/bin/python -m ids.live_ids --iface ens37 --model ml/models/best_model.joblib --ips
+With the web dashboard (react_frontend/dist copied to the victim), open http://192.168.138.20:8000:
+    sudo .venv/bin/python -m ids.live_ids --iface ens37 --ips --ttl 60 --api
 Replay a recording as if it were live (any OS, used for tests):
     python -m ids.live_ids --pcap data/pcaps/pilot_synflood.pcap --model ml/models/pilot_model.joblib --ips --dry-run
 """
@@ -35,6 +37,7 @@ from ips.blocker import DEFAULT_WHITELIST, Blocker  # noqa: E402
 DEFAULT_DB = "ids/alerts.db"
 BATCH_SIZE = 256       # flows sent to the model at once (one call per flow is far too slow)
 BATCH_DELAY = 0.5      # s max a finished flow waits before being classified
+TIMELINE_KEEP = 3600   # seconds of per-second flow counts kept for the dashboard chart
 
 
 class AlertStore:
@@ -76,8 +79,11 @@ class LiveIDS:
         self.recent = defaultdict(deque)       # (src, label) -> deque of (t, confidence, dst)
         self.last_alert = {}                   # (src, label) -> t
         self.flows_by_class = Counter()
+        self.timeline = {}                     # int second -> Counter of classified flows (dashboard)
         self.alerts = []
         self.packets = 0
+        self.started = time.time()
+        self.capture_restarts = 0
         self.pending = []                      # finished flows waiting to be classified
         self.pending_since = None
 
@@ -139,8 +145,18 @@ class LiveIDS:
             for row, p, c in zip(rows, pred, conf):
                 label = self.classes[int(p)]
                 self.flows_by_class[label] += 1
+                sec = int(row["flow_end"])
+                self.timeline.setdefault(sec, Counter())[label] += 1
                 if int(p) != self.normal:
                     self.consider(row, label, float(c))
+            if len(self.timeline) > TIMELINE_KEEP:        # keep the last hour only
+                for sec in sorted(self.timeline)[:-TIMELINE_KEEP]:
+                    del self.timeline[sec]
+
+    def timeline_since(self, start):
+        """[(second, {label: flows})] for seconds >= start (copy, safe for the API thread)."""
+        with self.model_lock:
+            return [(s, dict(c)) for s, c in sorted(self.timeline.items()) if s >= start]
 
     def consider(self, row, label, confidence):
         src, t = row["src_ip"], row["flow_end"]
@@ -171,7 +187,8 @@ class LiveIDS:
                  f"confidence {mean_conf:.0%})  action={action}")
 
     def summary(self):
-        return {"packets": self.packets, "flows": dict(self.flows_by_class), "alerts": len(self.alerts)}
+        with self.model_lock:                  # also read by the dashboard API thread
+            return {"packets": self.packets, "flows": dict(self.flows_by_class), "alerts": len(self.alerts)}
 
 
 # ---------------------------------------------------------------- runners
@@ -205,6 +222,7 @@ def run_live(ids, iface, stats_every=10):
             time.sleep(1.0)
             if not sniffer.running:                    # Scapy closes the socket on any callback error
                 print("[ids] WARNING: capture stopped, restarting it")
+                ids.capture_restarts += 1
                 sniffer = start()
             ids.tick(time.time())
             if time.time() - last_stats >= stats_every:
@@ -217,6 +235,22 @@ def run_live(ids, iface, stats_every=10):
         if sniffer.running:
             sniffer.stop()
         ids.finish()
+
+
+def start_api(ids, args):
+    from ids.api import DashboardAPI
+    host = args.api_host
+    if not host:
+        host = "127.0.0.1"
+        if args.iface:                             # lab interface only: unblock has no login
+            from scapy.all import get_if_addr
+            host = get_if_addr(args.iface)
+    settings = {"model": ids.model_name, "mode": "live" if args.iface else "replay",
+                "source": args.iface or os.path.basename(args.pcap), "threshold": args.threshold,
+                "min_flows": args.min_flows, "window": args.window,
+                "whitelist": list(args.whitelist)}
+    DashboardAPI(ids, args.db, settings).serve(host, args.api_port)
+    print(f"[ids] dashboard on http://{host}:{args.api_port}")
 
 
 def main(argv=None):
@@ -234,6 +268,9 @@ def main(argv=None):
     p.add_argument("--ttl", type=int, default=300, help="seconds an attacker stays blocked")
     p.add_argument("--whitelist", nargs="*", default=DEFAULT_WHITELIST, help="never alert on / block these IPs")
     p.add_argument("--db", default=DEFAULT_DB)
+    p.add_argument("--api", action="store_true", help="serve the web dashboard + its API")
+    p.add_argument("--api-host", help="address to listen on (default: the --iface address, else 127.0.0.1)")
+    p.add_argument("--api-port", type=int, default=8000)
     args = p.parse_args(argv)
 
     bundle = joblib.load(args.model)
@@ -241,11 +278,20 @@ def main(argv=None):
     blocker = Blocker(ttl=args.ttl, whitelist=args.whitelist, dry_run=args.dry_run) if args.ips else None
     ids = LiveIDS(bundle, args.threshold, args.min_flows, args.window, args.cooldown,
                   blocker=blocker, store=AlertStore(args.db), whitelist=args.whitelist)
+    if args.api:
+        start_api(ids, args)
     try:
         if args.pcap:
             run_pcap(ids, args.pcap)
+            if args.api:                           # keep the dashboard up to look at the replay
+                print("[ids] replay done, dashboard still running (Ctrl+C to stop)")
+                while True:
+                    time.sleep(1.0)
+                    ids.tick(time.time())
         else:
             run_live(ids, args.iface)
+    except KeyboardInterrupt:
+        print("\n[ids] stopping")
     finally:
         if blocker:
             blocker.teardown()          # never leave the victim with stale blocks
