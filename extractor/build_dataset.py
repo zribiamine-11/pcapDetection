@@ -6,16 +6,18 @@ IDS, so training data and live data are computed the same way.
 
 Labels come from a CSV file (one line per attack session), for example:
 
-    pcap,label,attacker_ip,start,end
-    synflood_01.pcap,SYN_Flood,192.168.138.10,1765440000.0,1765440060.0
-    portscan_01.pcap,PortScan,192.168.138.10,,
-    normal_01.pcap,Normal,,,
+    pcap,label,attacker_ip,target_ip,protocol,start,end
+    synflood_01.pcap,SYN_Flood,192.168.138.10,192.168.138.20,tcp,,
+    portscan_01.pcap,PortScan,192.168.138.10,192.168.138.20,tcp,1765440000.0,1765440060.0
+    normal_01.pcap,Normal,192.168.138.10,192.168.138.20,tcp,,
 
-A flow gets the session's label when:
-  - its file matches `pcap`, and
-  - its source IP is `attacker_ip` (empty = any source), and
-  - it starts between `start` and `end` (empty = whole file).
-Every other flow is labeled "Normal".
+A flow gets the session's label when ALL of these hold (empty field = no condition):
+  - its file matches `pcap`
+  - its source IP is `attacker_ip`
+  - its destination IP is `target_ip`
+  - its protocol is `protocol` (tcp / udp / icmp)
+  - it starts between `start` and `end`
+Every other flow is labeled "Normal" (background traffic, victim's own traffic...).
 
 Usage:
     python -m extractor.build_dataset data/pcaps --labels data/labels.csv --out data/csv/dataset.csv
@@ -32,11 +34,12 @@ from scapy.utils import PcapReader
 from extractor.flow_extractor import FlowExtractor, META_COLUMNS, FEATURE_COLUMNS
 
 DEFAULT_LABEL = "Normal"
+PROTOCOLS = {"tcp": 6, "udp": 17, "icmp": 1}
 OUT_COLUMNS = ["session"] + META_COLUMNS + FEATURE_COLUMNS + ["label"]
 
 
 def load_labels(path):
-    """labels.csv -> {pcap file name: [(label, attacker_ip, start, end), ...]}"""
+    """labels.csv -> {pcap file name: [(label, attacker_ip, target_ip, proto, start, end), ...]}"""
     rules = {}
     if not path:
         return rules
@@ -45,15 +48,21 @@ def load_labels(path):
             start = float(line["start"]) if line.get("start") else None
             end = float(line["end"]) if line.get("end") else None
             ip = (line.get("attacker_ip") or "").strip() or None
+            target = (line.get("target_ip") or "").strip() or None
+            proto = PROTOCOLS.get((line.get("protocol") or "").strip().lower())
             rules.setdefault(line["pcap"].strip(), []).append(
-                (line["label"].strip(), ip, start, end)
+                (line["label"].strip(), ip, target, proto, start, end)
             )
     return rules
 
 
 def label_for(row, rules):
-    for label, ip, start, end in rules:
+    for label, ip, target, proto, start, end in rules:
         if ip and row["src_ip"] != ip:
+            continue
+        if target and row["dst_ip"] != target:
+            continue
+        if proto and row["protocol"] != proto:
             continue
         if start is not None and row["flow_start"] < start:
             continue

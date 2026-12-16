@@ -23,9 +23,10 @@ Scapy in an isolated VMware lab.
 | `SYN_Flood` | Transport | One source sends a large number of SYN to **one** port without completing the handshake | Scapy SYN packets at high rate to port 80 |
 | `HTTP_Flood` | Application | One source opens many complete connections and sends many HTTP requests | Scapy TCP handshake + HTTP GET in a loop |
 
-**Labeling:** each attack script logs `(attacker IP, start time, end time, class)`.
-A flow is labeled with that class if its source is the attacker IP and it falls
-inside that time interval; every other flow is labeled `Normal`.
+**Labeling:** each session is recorded in its own PCAP and each attack script logs
+`(PCAP, class, attacker IP, victim IP, protocol)`. A flow gets the attack label only
+if it goes from the attacker IP to the victim IP over TCP; every other flow
+(background traffic, victim's own traffic) is labeled `Normal`.
 
 ## 4. Analysis unit: the flow
 A **flow** = all packets sharing the same

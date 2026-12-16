@@ -48,6 +48,10 @@ starts the capture on Ubuntu, runs the generator on Kali, stops the capture; at 
 end it copies the PCAPs and labels.csv to `data/` and builds `data/csv/dataset.csv`.
 
 One-time setup (needs the SSH keys already installed):
+- **Ubuntu**: a large file for the legitimate "download" activity of normal.py
+  ```
+  sudo mkdir -p /var/www/html/files && sudo dd if=/dev/urandom of=/var/www/html/files/big.bin bs=1M count=20
+  ```
 - **Ubuntu**: allow the capture without a password
   ```
   echo 'ubuntu ALL=(root) NOPASSWD: /home/ubuntu/pcapDetection/traffic_gen/capture.sh, /usr/bin/pkill' | sudo tee /etc/sudoers.d/pcap-lab
@@ -62,8 +66,24 @@ One-time setup (needs the SSH keys already installed):
 
 Run (Windows, repo root):
 ```
+.venv\Scripts\python.exe traffic_gen\run_sessions.py --pilot       # 4 short sessions first (~5 min)
 .venv\Scripts\python.exe traffic_gen\run_sessions.py --dry-run     # show the plan
 .venv\Scripts\python.exe traffic_gen\run_sessions.py               # ~1 hour
 .venv\Scripts\python.exe traffic_gen\run_sessions.py --only synflood_01
 ```
 Already recorded sessions are skipped, so the script can be restarted after a failure.
+
+## Data quality safeguards
+- **Labels**: only flows *Kali -> victim, TCP* get the attack label; Kali's
+  background traffic (multicast...) and every other flow stay Normal.
+- **No control traffic**: the Windows <-> Ubuntu SSH session that drives the lab
+  is excluded from the capture (`capture.sh` filter).
+- **No "Scapy signature"**: attacks use random real-world TCP fingerprints
+  (Linux / Windows / nmap: TTL, window, options); 30 % of HTTP-flood connections
+  use the kernel's real TCP stack and close with FIN.
+- **Realistic normal traffic**: besides slow browsing, normal.py produces
+  legitimate heavy traffic (parallel page loads, 20 MB downloads, keep-alive API
+  calls) so the model does not learn "a lot of traffic = attack".
+- **Checks**: `run_sessions.py` logs dropped packets and failed connections to
+  `data/session_log.csv`; `python -m extractor.validate` flags every session where
+  the attack is missing or does not look as expected (FAIL = record it again).

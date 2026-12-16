@@ -16,7 +16,7 @@ Examples (on Kali, from the repo root):
 import random
 import time
 
-from common import RateLimiter, base_parser, check_environment, write_label
+from common import RateLimiter, base_parser, check_environment, random_profile, write_label
 
 FLAGS = {"syn": "S", "null": "", "fin": "F", "xmas": "FPU"}
 
@@ -58,13 +58,15 @@ def main():
         while time.time() < end and (args.passes == 0 or passes < args.passes):
             mode = random.choice(list(FLAGS)) if args.mode == "mixed" else args.mode
             modes_used.add(mode)
+            ttl, window, options = random_profile()     # one fingerprint per pass
             order = ports[:]
             random.shuffle(order)               # nmap randomises the port order
             for port in order:
                 if time.time() >= end:
                     break
-                pkt = IP(dst=args.target) / TCP(sport=sport, dport=port, flags=FLAGS[mode],
-                                                seq=random.getrandbits(32), window=1024)
+                pkt = IP(dst=args.target, ttl=ttl) / TCP(sport=sport, dport=port, flags=FLAGS[mode],
+                                                         seq=random.getrandbits(32), window=window,
+                                                         options=options)
                 sock.send(pkt)
                 sent += 1
                 limiter.wait()

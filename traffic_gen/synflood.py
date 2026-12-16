@@ -19,7 +19,8 @@ import contextlib
 import random
 import time
 
-from common import RateLimiter, base_parser, check_environment, drop_kernel_rst, write_label
+from common import (RateLimiter, base_parser, check_environment, drop_kernel_rst,
+                    random_profile, write_label)
 
 
 def main():
@@ -44,9 +45,11 @@ def main():
     try:
         with guard:
             while time.time() < end:
-                pkt = IP(dst=args.target) / TCP(sport=random.randint(1024, 65535), dport=args.dport,
-                                                flags="S", seq=random.getrandbits(32),
-                                                window=random.choice([512, 1024, 8192, 64240]))
+                ttl, window, options = random_profile()
+                pkt = IP(dst=args.target, ttl=ttl) / TCP(sport=random.randint(1024, 65535),
+                                                         dport=args.dport, flags="S",
+                                                         seq=random.getrandbits(32),
+                                                         window=window, options=options)
                 sock.send(pkt)
                 sent += 1
                 limiter.wait()

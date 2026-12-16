@@ -17,8 +17,14 @@ Needs: SSH keys to both VMs and passwordless sudo for the two lab commands
     .venv\\Scripts\\python.exe traffic_gen\\run_sessions.py              # all sessions
     .venv\\Scripts\\python.exe traffic_gen\\run_sessions.py --only synflood_01 httpflood_01
     .venv\\Scripts\\python.exe traffic_gen\\run_sessions.py --dry-run
+    .venv\\Scripts\\python.exe traffic_gen\\run_sessions.py --pilot         # 4 short sessions, ~5 min
+
+After building the CSV, extractor/validate.py checks every session (dropped
+packets, attack really present, expected behaviour) before any training.
 """
 import argparse
+import csv
+import re
 import subprocess
 import sys
 import time
@@ -47,6 +53,15 @@ SESSIONS = [
     ("httpflood_02", "httpflood.py", "--rate 300 --workers 16 --requests 5", 60),
     ("httpflood_03", "httpflood.py", "--rate 30 --random-paths", 60),
 ]
+# Short sessions to check the whole chain before the full recording
+PILOT = [
+    ("pilot_normal",    "normal.py",    "--users 4 --think 0.5-5", 120),
+    ("pilot_portscan",  "portscan.py",  "--mode mixed --ports 1-1024 --rate 200", 30),
+    ("pilot_synflood",  "synflood.py",  "--rate 500", 30),
+    ("pilot_httpflood", "httpflood.py", "--rate 100", 30),
+]
+SESSION_LOG = ROOT / "data" / "session_log.csv"
+LOG_FIELDS = ["session", "script", "args", "duration", "captured", "dropped", "attempts", "failed", "ended"]
 CAPTURE_MARGIN = 40      # s the capture keeps running after the planned duration (max)
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
@@ -85,27 +100,60 @@ def run_session(session, script, args, duration):
     if capture.poll() is not None:
         print(capture.stdout.read())
         raise RuntimeError(f"capture for {session} did not start")
+    gen_out = ""
     try:
-        ssh(KALI, f"cd {KALI_REPO} && sudo -n python3 traffic_gen/{script} "
-                  f"--session {session} {args} --duration {duration}")
+        gen = ssh(KALI, f"cd {KALI_REPO} && sudo -n python3 traffic_gen/{script} "
+                        f"--session {session} {args} --duration {duration}",
+                  check=False, capture_output=True)
+        gen_out = gen.stdout + gen.stderr
+        print("\n".join("  kali   | " + line for line in gen_out.strip().splitlines()))
+        if gen.returncode:
+            raise RuntimeError(f"generator for {session} failed (exit {gen.returncode})")
     finally:
         time.sleep(3)                                 # last answers of the victim
         ssh(UBUNTU, f"sudo -n /usr/bin/pkill -INT -f 'tcpdump.*{session}.pcap'", check=False)
-        out, _ = capture.communicate(timeout=seconds + 30)
-        print("  " + out.strip().splitlines()[-1] if out.strip() else "  (no capture output)")
+        cap_out, _ = capture.communicate(timeout=seconds + 30)
+        print("\n".join("  ubuntu | " + line for line in cap_out.strip().splitlines()[-4:]))
+        log_session(session, script, args, duration, cap_out, gen_out)
 
 
-def collect_and_build():
+def _num(pattern, text):
+    m = re.search(pattern, text)
+    return int(m.group(1)) if m else ""
+
+
+def log_session(session, script, args, duration, cap_out, gen_out):
+    """Append capture/generator statistics, read by extractor/validate.py."""
+    SESSION_LOG.parent.mkdir(parents=True, exist_ok=True)
+    new = not SESSION_LOG.exists()
+    with open(SESSION_LOG, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=LOG_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow({
+            "session": session, "script": script, "args": args, "duration": duration,
+            "captured": _num(r"(\d+) packets captured", cap_out),
+            "dropped": _num(r"(\d+) packets dropped by kernel", cap_out),
+            "attempts": _num(r"(\d+) connections,", gen_out),
+            "failed": _num(r"(\d+) failed handshakes", gen_out),
+            "ended": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+
+
+def collect_and_build(names, out_csv):
     print("\n== Copying files to Windows")
-    (ROOT / "data" / "pcaps").mkdir(parents=True, exist_ok=True)
-    subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f"{UBUNTU}:{UBUNTU_REPO}/data/pcaps/*.pcap",
-                    str(ROOT / "data" / "pcaps")], check=True)
+    pcap_dir = ROOT / "data" / "pcaps"
+    pcap_dir.mkdir(parents=True, exist_ok=True)
+    remote = " ".join(f"{UBUNTU_REPO}/data/pcaps/{n}.pcap" for n in names)
+    subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f"{UBUNTU}:{remote}", str(pcap_dir)], check=True)
     subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f"{KALI}:{KALI_REPO}/data/labels.csv",
                     str(ROOT / "data" / "labels.csv")], check=True)
-    print("\n== Building the CSV dataset")
-    subprocess.run([sys.executable, "-m", "extractor.build_dataset", "data/pcaps",
-                    "--labels", "data/labels.csv", "--out", "data/csv/dataset.csv"],
-                   cwd=ROOT, check=True)
+    print(f"\n== Building {out_csv}")
+    subprocess.run([sys.executable, "-m", "extractor.build_dataset",
+                    *[f"data/pcaps/{n}.pcap" for n in names],
+                    "--labels", "data/labels.csv", "--out", out_csv], cwd=ROOT, check=True)
+    print("\n== Checking the dataset")
+    subprocess.run([sys.executable, "-m", "extractor.validate", out_csv], cwd=ROOT, check=False)
 
 
 def main():
@@ -113,9 +161,12 @@ def main():
     p.add_argument("--only", nargs="+", help="run only these sessions")
     p.add_argument("--dry-run", action="store_true", help="show the plan and exit")
     p.add_argument("--no-build", action="store_true", help="do not copy files / build the CSV at the end")
+    p.add_argument("--pilot", action="store_true", help="run the 4 short pilot sessions only")
     args = p.parse_args()
 
-    plan = [s for s in SESSIONS if not args.only or s[0] in args.only]
+    sessions = PILOT if args.pilot else SESSIONS
+    plan = [s for s in sessions if not args.only or s[0] in args.only]
+    out_csv = "data/csv/pilot.csv" if args.pilot else "data/csv/dataset.csv"
     total = sum(d + 15 for *_, d in plan)
     print(f"{len(plan)} sessions, about {total / 60:.0f} minutes")
     for name, script, a, d in plan:
@@ -135,7 +186,7 @@ def main():
         time.sleep(5)                                  # quiet gap between sessions
     print(f"\nRecorded: {done or '-'}\nSkipped: {skipped or '-'}")
     if not args.no_build:
-        collect_and_build()
+        collect_and_build([name for name, *_ in plan], out_csv)
 
 
 if __name__ == "__main__":

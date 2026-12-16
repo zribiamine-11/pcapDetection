@@ -9,6 +9,7 @@ import argparse
 import csv
 import ipaddress
 import os
+import random
 import subprocess
 import sys
 import time
@@ -20,7 +21,8 @@ DEFAULT_TARGET = "192.168.138.20"     # Ubuntu victim
 DEFAULT_IFACE = "eth1"                # Kali interface on VMnet1
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LABELS = ROOT / "data" / "labels.csv"
-LABEL_FIELDS = ["pcap", "label", "attacker_ip", "start", "end", "generator", "params"]
+LABEL_FIELDS = ["pcap", "label", "attacker_ip", "target_ip", "protocol",
+                "start", "end", "generator", "params"]
 
 
 def base_parser(description, default_duration=60):
@@ -55,11 +57,13 @@ def source_ip(iface):
     return get_if_addr(iface)
 
 
-def write_label(args, label, attacker_ip, start, end, generator, params):
+def write_label(args, label, attacker_ip, start, end, generator, params, protocol="tcp"):
     """
-    Append one session line. start/end are informational (Kali clock):
-    the extractor labels the whole PCAP by attacker IP, so a clock difference
-    between Kali and Ubuntu cannot mislabel flows.
+    Append one session line. Only flows attacker_ip -> target_ip using `protocol`
+    get the label; every other flow of the PCAP (Kali background traffic such as
+    multicast, the victim's own traffic...) stays Normal.
+    start/end are informational (Kali clock), so a clock difference between Kali
+    and Ubuntu cannot mislabel flows.
     """
     path = Path(args.labels)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,6 +76,8 @@ def write_label(args, label, attacker_ip, start, end, generator, params):
             "pcap": f"{args.session}.pcap",
             "label": label,
             "attacker_ip": attacker_ip,
+            "target_ip": args.target,
+            "protocol": protocol,
             "start": "",
             "end": "",
             "generator": generator,
@@ -97,6 +103,35 @@ def drop_kernel_rst(target, dport):
     finally:
         subprocess.run(["iptables", "-D", *rule], check=False)
         print("[iptables] rule removed")
+
+
+# TCP fingerprints of real systems, so the model cannot learn "Scapy packet = attack".
+# (TCP options -> SYN size: none 40 B, nmap 44 B, Windows 52 B, Linux 60 B)
+_SYN_PROFILES = [
+    {"ttl": 64,  "window": 64240, "options": "linux"},
+    {"ttl": 128, "window": 64240, "options": "windows"},
+    {"ttl": 64,  "window": 1024,  "options": "nmap"},
+    {"ttl": 64,  "window": 512,   "options": "none"},
+    {"ttl": 255, "window": 8192,  "options": "nmap"},
+]
+
+
+def tcp_options(kind):
+    if kind == "linux":
+        return [("MSS", 1460), ("SAckOK", b""), ("Timestamp", (random.getrandbits(32), 0)),
+                ("NOP", None), ("WScale", 7)]
+    if kind == "windows":
+        return [("MSS", 1460), ("NOP", None), ("WScale", 8), ("NOP", None), ("NOP", None),
+                ("SAckOK", b"")]
+    if kind == "nmap":
+        return [("MSS", 1460)]
+    return []
+
+
+def random_profile():
+    """(ttl, window, TCP options) of a randomly chosen real-world TCP stack."""
+    prof = random.choice(_SYN_PROFILES)
+    return prof["ttl"], prof["window"], tcp_options(prof["options"])
 
 
 class RateLimiter:

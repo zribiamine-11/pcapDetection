@@ -3,6 +3,9 @@ Normal (legitimate) traffic generator — Scapy + standard Python.
 
 Simulates a few users working on the victim server, with human think times:
   web       : load the web page and its image with a real browser-like client
+  burst     : open a page that loads many resources in parallel (5-15 connections)
+  download  : download a large file (/files/big.bin, see README) -> long, heavy flow
+  api       : several requests on one keep-alive connection, like a web app
   scapy_web : one HTTP request over a Scapy-built connection, at human pace
               (so the model does not learn "Scapy packet = attack")
   ping      : a few ICMP echo requests (Scapy)
@@ -14,23 +17,29 @@ Examples (on Kali, from the repo root):
   sudo python3 traffic_gen/normal.py --session normal_02 --duration 600 --users 6 --think 0.5-5
 """
 import contextlib
+import http.client
 import random
 import socket
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from types import SimpleNamespace
 
 from common import base_parser, check_environment, drop_kernel_rst, write_label
 
 ACTIVITIES = {          # activity -> weight
-    "web": 50,
-    "scapy_web": 10,
-    "ping": 15,
-    "ssh": 10,
-    "dns": 15,
+    "web": 30,
+    "burst": 12,
+    "download": 8,
+    "api": 10,
+    "scapy_web": 8,
+    "ping": 12,
+    "ssh": 8,
+    "dns": 12,
 }
+BIG_FILE = "/files/big.bin"     # create it on Ubuntu (traffic_gen/README.md); "/" is used if missing
 DOMAINS = ["example.com", "ubuntu.com", "kali.org", "python.org", "github.com", "wikipedia.org"]
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
 
@@ -42,6 +51,44 @@ def act_web(args, ctx):
         with urllib.request.urlopen(req, timeout=5) as resp:
             resp.read()
         time.sleep(random.uniform(0.05, 0.3))
+
+
+def _get(args, path, timeout=10):
+    req = urllib.request.Request(f"http://{args.target}{path}", headers={"User-Agent": BROWSER_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return len(resp.read())
+    except urllib.error.HTTPError:
+        return 0
+
+
+def act_burst(args, ctx):
+    """A page with many images/scripts: the browser opens several connections at once."""
+    paths = ["/", "/icons/ubuntu-logo.png", "/icons/", f"/?page={random.randint(1, 50)}"]
+    threads = [threading.Thread(target=_get, args=(args, random.choice(paths), 5))
+               for _ in range(random.randint(5, 15))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
+def act_download(args, ctx):
+    """Legitimate large transfer: many packets and bytes on one connection."""
+    if not _get(args, BIG_FILE, timeout=60):
+        _get(args, "/")
+
+
+def act_api(args, ctx):
+    """A web app polling the server: several requests on one keep-alive connection."""
+    conn = http.client.HTTPConnection(args.target, 80, timeout=5)
+    try:
+        for _ in range(random.randint(3, 10)):
+            conn.request("GET", f"/?api={random.randint(1, 1000)}", headers={"User-Agent": BROWSER_UA})
+            conn.getresponse().read()
+            time.sleep(random.uniform(0.2, 2.0))
+    finally:
+        conn.close()
 
 
 def act_scapy_web(args, ctx):
@@ -77,8 +124,8 @@ def act_dns(args, ctx):
                     timeout=2, verbose=0)
 
 
-HANDLERS = {"web": act_web, "scapy_web": act_scapy_web, "ping": act_ping,
-            "ssh": act_ssh, "dns": act_dns}
+HANDLERS = {"web": act_web, "burst": act_burst, "download": act_download, "api": act_api,
+            "scapy_web": act_scapy_web, "ping": act_ping, "ssh": act_ssh, "dns": act_dns}
 
 
 def user(args, stop_at, stats, lock, think):
@@ -91,7 +138,7 @@ def user(args, stop_at, stats, lock, think):
             try:
                 HANDLERS[name](args, ctx)
                 ok = True
-            except (OSError, socket.timeout, subprocess.TimeoutExpired):
+            except (OSError, socket.timeout, subprocess.TimeoutExpired, http.client.HTTPException):
                 ok = False
             with lock:
                 stats[name] = stats.get(name, 0) + 1
