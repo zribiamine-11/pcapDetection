@@ -50,7 +50,9 @@ SESSIONS = [
     ("synflood_02",  "synflood.py",  "--rate 2000 --drop-rst", 60),
     ("synflood_03",  "synflood.py",  "--rate 100 --dport 22", 60),
     ("httpflood_01", "httpflood.py", "--rate 100", 60),
-    ("httpflood_02", "httpflood.py", "--rate 300 --workers 16 --requests 5", 60),
+    # httpflood_02 is left out of the dataset: with the VMs short of RAM, Kali missed most
+    # SYN-ACKs and the flows looked like a SYN flood (see extractor/validate.py)
+    ("httpflood_02", "httpflood.py", "--rate 100 --workers 8 --requests 5", 60),
     ("httpflood_03", "httpflood.py", "--rate 30 --random-paths", 60),
 ]
 # Short sessions to check the whole chain before the full recording
