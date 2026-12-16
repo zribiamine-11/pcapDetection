@@ -8,6 +8,8 @@ Decision: one misclassified flow must not block anybody, so an ALERT is raised
 for a source IP only when, during the last `--window` seconds, at least
 `--min-flows` of its flows were classified as the same attack with an average
 confidence >= `--threshold`. With --ips the source is then blocked (iptables).
+Flows are judged in batches (~0.5 s): per source, only the attack it shows most in the
+batch is considered, and a blocked source keeps the attack it was blocked for.
 
 Every alert is printed and stored in SQLite (ids/alerts.db) for the dashboard.
 
@@ -142,13 +144,21 @@ class LiveIDS:
         # doing it together crashed the sniffer ("deque mutated during iteration").
         with self.model_lock:
             pred, conf = self.predict(rows)
+            batch = defaultdict(Counter)                   # src -> attack label -> flows in this batch
             for row, p, c in zip(rows, pred, conf):
                 label = self.classes[int(p)]
                 self.flows_by_class[label] += 1
                 sec = int(row["flow_end"])
                 self.timeline.setdefault(sec, Counter())[label] += 1
-                if int(p) != self.normal:
-                    self.consider(row, label, float(c))
+                if int(p) == self.normal or row["src_ip"] in self.whitelist:
+                    continue
+                label = self.attack_label(row["src_ip"], label)
+                self.remember(row, label, float(c))
+                batch[row["src_ip"]][label] += 1
+            # One decision per source and batch, for its dominant attack: the first probes of a
+            # port scan can look like a SYN flood, they must not raise a SYN_Flood alert of their own.
+            for src, counts in batch.items():
+                self.consider(src, counts.most_common(1)[0][0])
             if len(self.timeline) > TIMELINE_KEEP:        # keep the last hour only
                 for sec in sorted(self.timeline)[:-TIMELINE_KEEP]:
                     del self.timeline[sec]
@@ -158,13 +168,24 @@ class LiveIDS:
         with self.model_lock:
             return [(s, dict(c)) for s, c in sorted(self.timeline.items()) if s >= start]
 
-    def consider(self, row, label, confidence):
-        src, t = row["src_ip"], row["flow_end"]
-        if src in self.whitelist:
-            return
+    def attack_label(self, src, label):
+        """Once a source is blocked, the victim no longer answers it, so its flows look like
+        half-open connections (a blocked port scan looks like a SYN flood). Keep the attack
+        that caused the block for as long as the block lasts."""
+        if self.blocker:
+            info = self.blocker.blocked.get(src)
+            if info:
+                return info["label"]
+        return label
+
+    def remember(self, row, label, confidence):
+        q = self.recent[(row["src_ip"], label)]
+        q.append((row["flow_end"], confidence, row["dst_ip"]))
+
+    def consider(self, src, label):
         key = (src, label)
         q = self.recent[key]
-        q.append((t, confidence, row["dst_ip"]))
+        t = q[-1][0]
         while q and q[0][0] < t - self.window:
             q.popleft()
         mean_conf = sum(c for _, c, _ in q) / len(q)
