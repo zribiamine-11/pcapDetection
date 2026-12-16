@@ -1,0 +1,4 @@
+*.sh text eol=lf
+traffic_gen/*.py text eol=lf
+ids/*.py text eol=lf
+ips/*.py text eol=lf

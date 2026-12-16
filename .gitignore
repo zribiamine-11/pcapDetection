@@ -31,3 +31,12 @@ react_frontend/dist/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+# =====================
+# ML IDS/IPS
+# =====================
+data/pcaps/
+data/csv/
+ml/models/
+*.joblib
+ml/results_pilot/
+*.db
