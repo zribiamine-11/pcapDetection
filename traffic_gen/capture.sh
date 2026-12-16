@@ -3,13 +3,16 @@
 #
 #   sudo ./traffic_gen/capture.sh synflood_01          # Ctrl+C when Kali's script has finished
 #   sudo ./traffic_gen/capture.sh normal_01 ens37      # other interface
+#   sudo ./traffic_gen/capture.sh normal_01 ens37 920  # stop by itself after 920 s
 #
 # The name MUST be the same as the --session given to the Kali script,
 # so data/labels.csv matches the PCAP file.
 set -euo pipefail
 
-SESSION="${1:?usage: sudo $0 <session_name> [interface]}"
+SESSION="${1:?usage: sudo $0 <session_name> [interface] [seconds]}"
 IFACE="${2:-ens37}"                 # Ubuntu interface on VMnet1 (192.168.138.20)
+SECONDS_MAX="${3:-}"                # empty = until Ctrl+C
+[[ "$SESSION" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "Session name: letters, digits, _ and - only."; exit 1; }
 LAB_NET="192.168.138.0/24"
 OUT_DIR="$(cd "$(dirname "$0")/.." && pwd)/data/pcaps"
 OUT="$OUT_DIR/$SESSION.pcap"
@@ -21,6 +24,10 @@ mkdir -p "$OUT_DIR"
 echo "[capture] $IFACE -> $OUT   (only lab traffic: net $LAB_NET)"
 echo "[capture] now start the script on Kali with --session $SESSION ; Ctrl+C here when it is done"
 # -s 0: full packets   -U: write each packet immediately   -n: no DNS resolution
-tcpdump -i "$IFACE" -s 0 -U -n -w "$OUT" net "$LAB_NET" || true
+if [[ -n "$SECONDS_MAX" ]]; then
+  timeout -s INT "$SECONDS_MAX" tcpdump -i "$IFACE" -s 0 -U -n -w "$OUT" net "$LAB_NET" || true
+else
+  tcpdump -i "$IFACE" -s 0 -U -n -w "$OUT" net "$LAB_NET" || true
+fi
 chown "${SUDO_USER:-root}": "$OUT" 2>/dev/null || true
 echo "[capture] saved $OUT ($(du -h "$OUT" | cut -f1))"

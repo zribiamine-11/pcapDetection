@@ -41,3 +41,29 @@ Then copy `data/pcaps/*.pcap` (Ubuntu) and `data/labels.csv` (Kali) to Windows a
 ```
 .venv\Scripts\python.exe -m extractor.build_dataset data/pcaps --labels data/labels.csv --out data/csv/dataset.csv
 ```
+
+## Automatic mode (all sessions, one after the other, from Windows)
+`run_sessions.py` runs on Windows and drives both VMs over SSH: for each session it
+starts the capture on Ubuntu, runs the generator on Kali, stops the capture; at the
+end it copies the PCAPs and labels.csv to `data/` and builds `data/csv/dataset.csv`.
+
+One-time setup (needs the SSH keys already installed):
+- **Ubuntu**: allow the capture without a password
+  ```
+  echo 'ubuntu ALL=(root) NOPASSWD: /home/ubuntu/pcapDetection/traffic_gen/capture.sh, /usr/bin/pkill' | sudo tee /etc/sudoers.d/pcap-lab
+  sudo chmod 440 /etc/sudoers.d/pcap-lab && sudo visudo -c
+  ```
+- **Kali**: allow the generators without a password
+  ```
+  echo 'kali ALL=(root) NOPASSWD: /usr/bin/python3' | sudo tee /etc/sudoers.d/pcap-lab
+  sudo chmod 440 /etc/sudoers.d/pcap-lab && sudo visudo -c
+  ```
+  (Lab VMs only: this lets the kali user run any Python script as root.)
+
+Run (Windows, repo root):
+```
+.venv\Scripts\python.exe traffic_gen\run_sessions.py --dry-run     # show the plan
+.venv\Scripts\python.exe traffic_gen\run_sessions.py               # ~1 hour
+.venv\Scripts\python.exe traffic_gen\run_sessions.py --only synflood_01
+```
+Already recorded sessions are skipped, so the script can be restarted after a failure.
