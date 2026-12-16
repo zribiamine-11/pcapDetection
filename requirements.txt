@@ -1,0 +1,10 @@
+# ML IDS/IPS project (root). The old rule-based API keeps backend/requirements.txt.
+scapy>=2.6
+pandas
+numpy
+scikit-learn
+xgboost
+imbalanced-learn
+joblib
+matplotlib
+seaborn
