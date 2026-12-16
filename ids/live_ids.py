@@ -1,0 +1,242 @@
+"""
+Real-time IDS (+ optional IPS) — Scapy.
+
+    live traffic --sniff()--> FlowExtractor --35 features--> best model --> decision
+                                (same code as the dataset)                  alert / block
+
+Decision: one misclassified flow must not block anybody, so an ALERT is raised
+for a source IP only when, during the last `--window` seconds, at least
+`--min-flows` of its flows were classified as the same attack with an average
+confidence >= `--threshold`. With --ips the source is then blocked (iptables).
+
+Every alert is printed and stored in SQLite (ids/alerts.db) for the dashboard.
+
+Live, on the Ubuntu victim (root needed to sniff and to block):
+    sudo .venv/bin/python -m ids.live_ids --iface ens37 --model ml/models/best_model.joblib --ips
+Replay a recording as if it were live (any OS, used for tests):
+    python -m ids.live_ids --pcap data/pcaps/pilot_synflood.pcap --model ml/models/pilot_model.joblib --ips --dry-run
+"""
+import argparse
+import os
+import sqlite3
+import sys
+import threading
+import time
+from collections import Counter, defaultdict, deque
+
+import joblib
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from extractor.flow_extractor import FEATURE_COLUMNS, FlowExtractor  # noqa: E402
+from ips.blocker import DEFAULT_WHITELIST, Blocker  # noqa: E402
+
+DEFAULT_DB = "ids/alerts.db"
+BATCH_SIZE = 256       # flows sent to the model at once (one call per flow is far too slow)
+BATCH_DELAY = 0.5      # s max a finished flow waits before being classified
+
+
+class AlertStore:
+    """SQLite table of alerts (read later by the dashboard)."""
+
+    def __init__(self, path):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("""CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL, src_ip TEXT, dst_ip TEXT,
+            label TEXT, confidence REAL, flows INTEGER, action TEXT, model TEXT)""")
+        self.db.commit()
+        self.lock = threading.Lock()
+
+    def add(self, **row):
+        with self.lock:
+            self.db.execute("INSERT INTO alerts (time, src_ip, dst_ip, label, confidence, flows, action, model)"
+                            " VALUES (:time, :src_ip, :dst_ip, :label, :confidence, :flows, :action, :model)", row)
+            self.db.commit()
+
+
+class LiveIDS:
+    def __init__(self, bundle, threshold=0.8, min_flows=3, window=10.0, cooldown=10.0,
+                 blocker=None, store=None, whitelist=(), log=print):
+        self.model = bundle["model"]
+        self.transformer = bundle["transformer"]
+        self.features = bundle["features"]
+        self.classes = bundle["classes"]
+        self.model_name = bundle.get("name", "model")
+        if self.features != FEATURE_COLUMNS:
+            raise ValueError("The model was trained on other features than this extractor computes.")
+        self.normal = self.classes.index("Normal")
+        self.threshold, self.min_flows, self.window, self.cooldown = threshold, min_flows, window, cooldown
+        self.blocker, self.store, self.log = blocker, store, log
+        self.whitelist = set(whitelist)
+        self.extractor = FlowExtractor()
+        self.lock = threading.Lock()
+        self.recent = defaultdict(deque)       # (src, label) -> deque of (t, confidence, dst)
+        self.last_alert = {}                   # (src, label) -> t
+        self.flows_by_class = Counter()
+        self.alerts = []
+        self.packets = 0
+        self.pending = []                      # finished flows waiting to be classified
+        self.pending_since = None
+
+    # ---------------------------------------------------------- input side
+    def on_packet(self, pkt):
+        with self.lock:
+            self.packets += 1
+            rows = self.extractor.process(pkt)
+            batch = self._queue(rows, float(pkt.time))
+        if batch:
+            self.classify(batch)
+
+    def tick(self, now=None):
+        """Every second when live: emit idle flows, classify waiting flows, release blocks."""
+        with self.lock:
+            rows = self.extractor.flush(now)
+            batch = self._queue(rows, now, force=True)
+        if batch:
+            self.classify(batch)
+        if self.blocker:
+            self.blocker.expire(now)
+
+    def finish(self):
+        with self.lock:
+            rows = self.extractor.flush_all()
+            batch = self._queue(rows, None, force=True)
+        if batch:
+            self.classify(batch)
+
+    def _queue(self, rows, now, force=False):
+        """Add finished flows; return a batch when it is big or old enough (lock held)."""
+        if rows:
+            if not self.pending:
+                self.pending_since = now
+            self.pending.extend(rows)
+        if not self.pending:
+            return None
+        old = now is not None and self.pending_since is not None and now - self.pending_since >= BATCH_DELAY
+        if force or old or len(self.pending) >= BATCH_SIZE:
+            batch, self.pending = self.pending, []
+            return batch
+        return None
+
+    # ------------------------------------------------------- model side
+    def predict(self, rows):
+        X = self.transformer.transform(pd.DataFrame(rows)[self.features])
+        if hasattr(self.model, "predict_proba"):
+            proba = self.model.predict_proba(X)
+            return proba.argmax(axis=1), proba.max(axis=1)
+        pred = self.model.predict(X)
+        return pred, np.ones(len(pred))
+
+    def classify(self, rows):
+        pred, conf = self.predict(rows)
+        for row, p, c in zip(rows, pred, conf):
+            label = self.classes[int(p)]
+            self.flows_by_class[label] += 1
+            if int(p) != self.normal:
+                self.consider(row, label, float(c))
+
+    def consider(self, row, label, confidence):
+        src, t = row["src_ip"], row["flow_end"]
+        if src in self.whitelist:
+            return
+        key = (src, label)
+        q = self.recent[key]
+        q.append((t, confidence, row["dst_ip"]))
+        while q and q[0][0] < t - self.window:
+            q.popleft()
+        mean_conf = sum(c for _, c, _ in q) / len(q)
+        if len(q) < self.min_flows or mean_conf < self.threshold:
+            return
+        if t - self.last_alert.get(key, -1e18) < self.cooldown:
+            return
+        self.last_alert[key] = t
+        action = "alert"
+        if self.blocker:
+            action = self.blocker.block(src, label, mean_conf)   # blocked / extended / whitelisted
+        alert = {"time": t, "src_ip": src, "dst_ip": q[-1][2], "label": label,
+                 "confidence": round(mean_conf, 4), "flows": len(q), "action": action,
+                 "model": self.model_name}
+        self.alerts.append(alert)
+        if self.store:
+            self.store.add(**alert)
+        self.log(f"[ALERT] {time.strftime('%H:%M:%S', time.localtime(t))}  {label:<10} "
+                 f"from {src} -> {alert['dst_ip']}  ({len(q)} flows in {self.window:.0f}s, "
+                 f"confidence {mean_conf:.0%})  action={action}")
+
+    def summary(self):
+        return {"packets": self.packets, "flows": dict(self.flows_by_class), "alerts": len(self.alerts)}
+
+
+# ---------------------------------------------------------------- runners
+def run_pcap(ids, path):
+    from scapy.utils import PcapReader
+    t0 = time.perf_counter()
+    with PcapReader(path) as reader:
+        for pkt in reader:
+            ids.on_packet(pkt)
+    ids.finish()
+    elapsed = time.perf_counter() - t0
+    s = ids.summary()
+    print(f"\n{path}: {s['packets']} packets, {sum(s['flows'].values())} flows classified "
+          f"in {elapsed:.1f}s ({s['packets'] / max(elapsed, 1e-9):.0f} packets/s)")
+    print(f"flows per predicted class: {s['flows']}")
+    print(f"alerts: {s['alerts']}")
+
+
+def run_live(ids, iface, stats_every=10):
+    from scapy.all import AsyncSniffer
+    sniffer = AsyncSniffer(iface=iface, prn=ids.on_packet, store=False, filter="ip")
+    sniffer.start()
+    print(f"[ids] listening on {iface} (Ctrl+C to stop)")
+    last_stats = time.time()
+    try:
+        while True:
+            time.sleep(1.0)
+            ids.tick(time.time())
+            if time.time() - last_stats >= stats_every:
+                last_stats = time.time()
+                s = ids.summary()
+                print(f"[ids] {s['packets']} packets | flows {s['flows']} | alerts {s['alerts']}")
+    except KeyboardInterrupt:
+        print("\n[ids] stopping")
+    finally:
+        sniffer.stop()
+        ids.finish()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Real-time ML IDS / IPS")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--iface", help="sniff this interface live (e.g. ens37)")
+    src.add_argument("--pcap", help="replay a PCAP file instead of sniffing")
+    p.add_argument("--model", default="ml/models/best_model.joblib")
+    p.add_argument("--threshold", type=float, default=0.8, help="min average confidence to alert")
+    p.add_argument("--min-flows", type=int, default=3, help="min attack flows from one source")
+    p.add_argument("--window", type=float, default=10.0, help="seconds considered per source")
+    p.add_argument("--cooldown", type=float, default=10.0, help="seconds between two alerts (same source+attack)")
+    p.add_argument("--ips", action="store_true", help="block the attackers (iptables)")
+    p.add_argument("--dry-run", action="store_true", help="IPS prints iptables commands instead of running them")
+    p.add_argument("--ttl", type=int, default=300, help="seconds an attacker stays blocked")
+    p.add_argument("--whitelist", nargs="*", default=DEFAULT_WHITELIST, help="never alert on / block these IPs")
+    p.add_argument("--db", default=DEFAULT_DB)
+    args = p.parse_args(argv)
+
+    bundle = joblib.load(args.model)
+    print(f"[ids] model {bundle.get('name')} ({args.model}), classes {bundle['classes']}")
+    blocker = Blocker(ttl=args.ttl, whitelist=args.whitelist, dry_run=args.dry_run) if args.ips else None
+    ids = LiveIDS(bundle, args.threshold, args.min_flows, args.window, args.cooldown,
+                  blocker=blocker, store=AlertStore(args.db), whitelist=args.whitelist)
+    try:
+        if args.pcap:
+            run_pcap(ids, args.pcap)
+        else:
+            run_live(ids, args.iface)
+    finally:
+        if blocker:
+            blocker.teardown()          # never leave the victim with stale blocks
+
+
+if __name__ == "__main__":
+    main()

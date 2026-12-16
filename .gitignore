@@ -39,3 +39,4 @@ data/csv/
 ml/models/
 *.joblib
 ml/results_pilot/
+*.db
