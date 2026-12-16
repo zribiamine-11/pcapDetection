@@ -111,7 +111,8 @@ def run_session(session, script, args, duration):
             raise RuntimeError(f"generator for {session} failed (exit {gen.returncode})")
     finally:
         time.sleep(3)                                 # last answers of the victim
-        ssh(UBUNTU, f"sudo -n /usr/bin/pkill -INT -f 'tcpdump.*{session}.pcap'", check=False)
+        # "[t]cpdump" so the pattern does not match this pkill command line itself
+        ssh(UBUNTU, f"sudo -n /usr/bin/pkill -INT -f '[t]cpdump .*/{session}.pcap'", check=False)
         cap_out, _ = capture.communicate(timeout=seconds + 30)
         print("\n".join("  ubuntu | " + line for line in cap_out.strip().splitlines()[-4:]))
         log_session(session, script, args, duration, cap_out, gen_out)
