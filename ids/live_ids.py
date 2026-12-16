@@ -71,7 +71,8 @@ class LiveIDS:
         self.blocker, self.store, self.log = blocker, store, log
         self.whitelist = set(whitelist)
         self.extractor = FlowExtractor()
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()           # extractor + pending batch
+        self.model_lock = threading.Lock()     # classify(): the sniffer thread and tick() both call it
         self.recent = defaultdict(deque)       # (src, label) -> deque of (t, confidence, dst)
         self.last_alert = {}                   # (src, label) -> t
         self.flows_by_class = Counter()
@@ -97,7 +98,8 @@ class LiveIDS:
         if batch:
             self.classify(batch)
         if self.blocker:
-            self.blocker.expire(now)
+            with self.model_lock:              # consider() may be blocking an IP at the same time
+                self.blocker.expire(now)
 
     def finish(self):
         with self.lock:
@@ -130,12 +132,15 @@ class LiveIDS:
         return pred, np.ones(len(pred))
 
     def classify(self, rows):
-        pred, conf = self.predict(rows)
-        for row, p, c in zip(rows, pred, conf):
-            label = self.classes[int(p)]
-            self.flows_by_class[label] += 1
-            if int(p) != self.normal:
-                self.consider(row, label, float(c))
+        # One batch at a time: consider() changes the per-source deques, and two threads
+        # doing it together crashed the sniffer ("deque mutated during iteration").
+        with self.model_lock:
+            pred, conf = self.predict(rows)
+            for row, p, c in zip(rows, pred, conf):
+                label = self.classes[int(p)]
+                self.flows_by_class[label] += 1
+                if int(p) != self.normal:
+                    self.consider(row, label, float(c))
 
     def consider(self, row, label, confidence):
         src, t = row["src_ip"], row["flow_end"]
@@ -187,13 +192,20 @@ def run_pcap(ids, path):
 
 def run_live(ids, iface, stats_every=10):
     from scapy.all import AsyncSniffer
-    sniffer = AsyncSniffer(iface=iface, prn=ids.on_packet, store=False, filter="ip")
-    sniffer.start()
+    def start():
+        s = AsyncSniffer(iface=iface, prn=ids.on_packet, store=False, filter="ip")
+        s.start()
+        return s
+
+    sniffer = start()
     print(f"[ids] listening on {iface} (Ctrl+C to stop)")
     last_stats = time.time()
     try:
         while True:
             time.sleep(1.0)
+            if not sniffer.running:                    # Scapy closes the socket on any callback error
+                print("[ids] WARNING: capture stopped, restarting it")
+                sniffer = start()
             ids.tick(time.time())
             if time.time() - last_stats >= stats_every:
                 last_stats = time.time()
@@ -202,7 +214,8 @@ def run_live(ids, iface, stats_every=10):
     except KeyboardInterrupt:
         print("\n[ids] stopping")
     finally:
-        sniffer.stop()
+        if sniffer.running:
+            sniffer.stop()
         ids.finish()
 
 
