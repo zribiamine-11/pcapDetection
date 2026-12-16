@@ -38,3 +38,4 @@ data/pcaps/
 data/csv/
 ml/models/
 *.joblib
+ml/results_pilot/
