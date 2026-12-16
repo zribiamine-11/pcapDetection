@@ -144,8 +144,8 @@ def collect_and_build(names, out_csv):
     print("\n== Copying files to Windows")
     pcap_dir = ROOT / "data" / "pcaps"
     pcap_dir.mkdir(parents=True, exist_ok=True)
-    remote = " ".join(f"{UBUNTU_REPO}/data/pcaps/{n}.pcap" for n in names)
-    subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f"{UBUNTU}:{remote}", str(pcap_dir)], check=True)
+    remote = [f"{UBUNTU}:{UBUNTU_REPO}/data/pcaps/{n}.pcap" for n in names]   # one argument per file
+    subprocess.run(["scp", "-q", "-o", "BatchMode=yes", *remote, str(pcap_dir)], check=True)
     subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f"{KALI}:{KALI_REPO}/data/labels.csv",
                     str(ROOT / "data" / "labels.csv")], check=True)
     print(f"\n== Building {out_csv}")

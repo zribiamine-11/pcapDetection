@@ -149,6 +149,15 @@ class _HostHistory:
         return not (self.starts or self.ends or self.pkts or self.http)
 
 
+def _is_reply(proto, sport, dport, flags):
+    """True if a packet opening a new flow is in fact a server -> client answer."""
+    if proto == 6 and flags & SYN:
+        return bool(flags & ACK)                 # SYN-ACK = answer, plain SYN = opening
+    if proto in (6, 17):
+        return 0 < sport < 1024 <= dport         # from a service port to a client port
+    return False
+
+
 def _parse(pkt):
     """Scapy packet -> plain tuple, or None if it is not IPv4 TCP/UDP/ICMP."""
     if IP not in pkt:
@@ -223,6 +232,10 @@ class FlowExtractor:
             cont = self.continued.pop(key, None)
             if cont:
                 flow = _Flow(ts, proto, cont[0], cont[1], cont[2], cont[3], handshake_done=True)
+            elif _is_reply(proto, sport, dport, flags):
+                # first packet seen is the SERVER's answer (e.g. a retransmitted SYN-ACK after
+                # the original flow timed out): the client stays the source of the flow
+                flow = _Flow(ts, proto, dst, dport, src, sport)
             else:
                 flow = _Flow(ts, proto, src, sport, dst, dport)
             self.flows[key] = flow
