@@ -2,7 +2,7 @@
 scapy>=2.6
 pandas
 numpy
-scikit-learn
+scikit-learn==1.8.0   # 1.9+ DLLs are blocked by Windows Smart App Control on the dev PC
 xgboost
 imbalanced-learn
 joblib
