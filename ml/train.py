@@ -153,7 +153,7 @@ def pick_best(table):
     return close.sort_values("predict_us_per_flow").iloc[0]["model"]
 
 
-def train_all(prepared, only=None, fast=False, results_dir=RESULTS_DIR, best_path=BEST_MODEL):
+def train_all(prepared, only=None, fast=False, results_dir=RESULTS_DIR, best_path=BEST_MODEL, choose=None):
     data = joblib.load(prepared)
     os.makedirs(results_dir, exist_ok=True)
     classes = data["classes"]
@@ -205,6 +205,11 @@ def train_all(prepared, only=None, fast=False, results_dir=RESULTS_DIR, best_pat
     plot_comparison(table, os.path.join(results_dir, "comparison.png"))
 
     best = pick_best(table)
+    if choose:
+        if choose not in fitted:
+            raise SystemExit(f"--choose {choose}: this model was not trained in this run")
+        print(f"\nAutomatic pick: {best}; using {choose} (chosen with --choose)")
+        best = choose
     os.makedirs(os.path.dirname(best_path), exist_ok=True)
     joblib.dump({
         "name": best, "model": fitted[best], "transformer": data["transformer"],
@@ -228,8 +233,10 @@ def main(argv=None):
     p.add_argument("--fast", action="store_true", help="default hyper-parameters, no tuning")
     p.add_argument("--results", default=RESULTS_DIR)
     p.add_argument("--best", default=BEST_MODEL)
+    p.add_argument("--choose", choices=["KNN", "RF", "DT", "XGB", "SVM", "NB"],
+                   help="save this model for the IDS instead of the automatic pick")
     args = p.parse_args(argv)
-    train_all(args.prepared, args.only, args.fast, args.results, args.best)
+    train_all(args.prepared, args.only, args.fast, args.results, args.best, args.choose)
 
 
 if __name__ == "__main__":
