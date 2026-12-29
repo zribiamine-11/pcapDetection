@@ -18,7 +18,7 @@ Live, on the Ubuntu victim (root needed to sniff and to block):
 With the web dashboard (react_frontend/dist copied to the victim), open http://192.168.138.20:8000:
     sudo .venv/bin/python -m ids.live_ids --iface ens37 --ips --ttl 60 --api
 Replay a recording as if it were live (any OS, used for tests):
-    python -m ids.live_ids --pcap data/pcaps/pilot_synflood.pcap --model ml/models/pilot_model.joblib --ips --dry-run
+    python -m ids.live_ids --pcap data/pcaps/synflood_03.pcap --ips --dry-run
 """
 import argparse
 import os
