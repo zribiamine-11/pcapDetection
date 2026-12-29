@@ -2,7 +2,7 @@
  * Lightweight dependency-free SVG icon components.
  */
 
-export const iconProps = {
+const iconProps = {
   width: "20",
   height: "20",
   viewBox: "0 0 24 24",
@@ -20,6 +20,15 @@ export function LayoutDashboardIcon(props) {
       <rect width="7" height="5" x="14" y="3" rx="1" />
       <rect width="7" height="9" x="14" y="12" rx="1" />
       <rect width="7" height="5" x="3" y="16" rx="1" />
+    </svg>
+  );
+}
+
+export function BanIcon(props) {
+  return (
+    <svg {...iconProps} {...props}>
+      <circle cx="12" cy="12" r="10" />
+      <path d="m4.9 4.9 14.2 14.2" />
     </svg>
   );
 }
