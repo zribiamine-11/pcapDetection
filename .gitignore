@@ -40,3 +40,8 @@ ml/models/
 *.joblib
 ml/results_pilot/
 *.db
+
+# demo outputs (video, screenshots, console log): regenerate with demo\record.ps1
+demo/*.mp4
+demo/screenshots/
+demo/demo_output.txt
